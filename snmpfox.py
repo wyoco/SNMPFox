@@ -56,6 +56,12 @@ HIGHLIGHT_BG = "#45475a"
 # Trap parser
 # ---------------------------------------------------------------------------
 
+# Matches the timestamp+source header line that starts each trap block
+# Example: 2026-04-03 19:07:02 UDP: [192.168.1.50]:62709->[0.0.0.0]:0 ...
+# Non-greedy .*? so we capture the FIRST IP (source), not the last (destination)
+TRAP_HEADER_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+.*?\[(\d+\.\d+\.\d+\.\d+)\]')
+
+
 def classify_severity(text):
     """Return (severity_label, color) based on keywords in the trap text."""
     lower = text.lower()
@@ -71,56 +77,63 @@ def classify_severity(text):
     return "Notice", COLOR_DEFAULT
 
 
-def parse_trap_block(lines):
-    """Parse a multi-line snmptrapd output block into a structured dict.
+def parse_trap_block(header_line, varbind_lines):
+    """Parse a trap header + varbind lines into a structured dict.
 
-    snmptrapd with the config we use outputs blocks like:
-
-        DISMAN-EVENT-MIB::sysUpTimeInstance = Timeticks: (123) 0:00:01.23
-        SNMPv2-MIB::snmpTrapOID.0 = OID: SNMPv2-MIB::coldStart
-        <optional varbinds>
-
-    The first line after a blank separator typically starts with the
-    source address when using -Lf /dev/stdout, but with -Lo it may vary.
-    We capture everything and present it readably.
+    Actual snmptrapd -Lo output format:
+        2026-04-03 19:07:02 UDP: [192.168.1.50]:62709->[0.0.0.0]:0 ...:
+        DISMAN-EVENT-MIB::sysUpTimeInstance = Timeticks: (5469260) 15:11:32.60
+        SNMPv2-MIB::snmpTrapOID.0 = OID: SNMPv2-SMI::enterprises.232.0.3035
+        SNMPv2-SMI::enterprises.232.11.2.11.1.0 = STRING: "Test trap from tiger"
     """
-    if not lines:
-        return None
+    # Parse header for timestamp and source IP
+    m = TRAP_HEADER_RE.match(header_line)
+    if m:
+        raw_ts = m.group(1)
+        source = m.group(2)
+        # Reformat timestamp to our short format
+        try:
+            dt = datetime.strptime(raw_ts, "%Y-%m-%d %H:%M:%S")
+            timestamp = dt.strftime("%m/%d %H:%M:%S")
+        except ValueError:
+            timestamp = datetime.now().strftime("%m/%d %H:%M:%S")
+    else:
+        timestamp = datetime.now().strftime("%m/%d %H:%M:%S")
+        source = "unknown"
 
-    timestamp = datetime.now().strftime("%m/%d %H:%M:%S")
-    source = ""
     oid = ""
     varbinds = []
 
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
+    # snmptrapd may put all varbinds on one line separated by tabs
+    # Split each line on tabs first, then process each piece
+    all_pieces = []
+    for line in varbind_lines:
+        pieces = re.split(r'\t+', line)
+        for p in pieces:
+            s = p.strip()
+            if s:
+                all_pieces.append(s)
 
-        # Source line: snmptrapd prints "hostname [ip]:" or similar
-        # With -n flag it prints the IP directly
-        ip_match = re.search(r'\[(?:UDP: )?\[?(\d+\.\d+\.\d+\.\d+)\]?', stripped)
-        if ip_match and not source:
-            source = ip_match.group(1)
-            continue
-
+    for piece in all_pieces:
         # Trap OID line
-        if "snmpTrapOID" in stripped or "enterprises" in stripped:
-            # Extract the OID value after the = sign
-            parts = stripped.split("=", 1)
+        if "snmpTrapOID" in piece:
+            parts = piece.split("=", 1)
             if len(parts) == 2:
                 oid = parts[1].strip()
-                # Clean up OID: prefix
                 if oid.startswith("OID:"):
                     oid = oid[4:].strip()
             continue
 
-        # sysUpTimeInstance — skip, not very useful for display
-        if "sysUpTimeInstance" in stripped:
+        # sysUpTimeInstance — skip, not useful for display
+        if "sysUpTimeInstance" in piece:
             continue
 
-        # Everything else is a varbind
-        varbinds.append(stripped)
+        # Everything else is a varbind — extract just the value part
+        if "=" in piece:
+            name_part, val_part = piece.split("=", 1)
+            varbinds.append(val_part.strip())
+        else:
+            varbinds.append(piece)
 
     # Build the full text for severity classification
     full_text = " ".join([oid] + varbinds)
@@ -129,14 +142,14 @@ def parse_trap_block(lines):
     # Build display summary
     summary_parts = []
     if oid:
-        summary_parts.append(oid)
+        summary_parts.append(f"Trap OID: {oid}")
     for vb in varbinds:
         summary_parts.append(vb)
     summary = "\n   ".join(summary_parts) if summary_parts else "(no details)"
 
     return {
         "timestamp": timestamp,
-        "source": source or "unknown",
+        "source": source,
         "summary": summary,
         "severity_label": severity_label,
         "severity_color": severity_color,
@@ -205,29 +218,40 @@ class TrapReceiver:
         self.reader_thread.start()
 
     def _read_output(self):
-        """Read snmptrapd stdout line by line, accumulate blocks, parse, and enqueue."""
-        block = []
+        """Read snmptrapd stdout, split on timestamp headers, parse and enqueue.
+
+        Each trap starts with a timestamp line like:
+            2026-04-03 19:07:02 UDP: [192.168.1.50]:62709->[0.0.0.0]:0 ...
+        Varbind lines follow until the next timestamp line.
+        """
+        header = None
+        varbind_lines = []
 
         for line in self.process.stdout:
             if not self.running:
                 break
 
             stripped = line.rstrip("\n")
+            if not stripped:
+                continue
 
-            # snmptrapd outputs a blank line between trap blocks
-            # Also, a new trap starts with a line that doesn't begin with whitespace
-            # and the block is non-empty
-            if stripped == "" and block:
-                trap = parse_trap_block(block)
-                if trap:
-                    self.trap_queue.put(trap)
-                block = []
-            elif stripped:
-                block.append(stripped)
+            # Is this a new trap header?
+            if TRAP_HEADER_RE.match(stripped):
+                # Flush previous trap if we have one
+                if header is not None:
+                    trap = parse_trap_block(header, varbind_lines)
+                    if trap:
+                        self.trap_queue.put(trap)
+                header = stripped
+                varbind_lines = []
+            elif header is not None:
+                # Accumulate varbind lines for current trap
+                varbind_lines.append(stripped)
+            # else: skip lines before first trap (e.g. "NET-SNMP version ...")
 
-        # Flush remaining block
-        if block:
-            trap = parse_trap_block(block)
+        # Flush last trap
+        if header is not None:
+            trap = parse_trap_block(header, varbind_lines)
             if trap:
                 self.trap_queue.put(trap)
 
